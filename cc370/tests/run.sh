@@ -1162,5 +1162,93 @@ for opt in -O0 -O1 -Os; do
     fi
 done
 
+# A large frame and 23 live values force a complement's destination to spill
+# past the 12-bit displacement range.  Reload must use a register: XC has no
+# index field (it used the index register number as a displacement), and XI
+# cannot take an indexed operand either.
+cat > "$WORK/complement.c" <<'EOF'
+typedef unsigned int fullword;
+typedef unsigned short halfword;
+typedef unsigned char byte;
+typedef WORD word;
+
+extern word sample(int);
+extern void observe(char *, unsigned);
+extern word consume(word, word, word, word, word, word, word, word,
+                    word, word, word, word, word, word, word, word,
+                    word, word, word, word, word, word, word);
+
+word spill(void)
+{
+    char space[4096];
+    observe(space, sizeof space);
+#define SAMPLE(i) word v##i = sample(space[0] + (i))
+    SAMPLE(0);  SAMPLE(1);  SAMPLE(2);  SAMPLE(3);  SAMPLE(4);  SAMPLE(5);
+    SAMPLE(6);  SAMPLE(7);  SAMPLE(8);  SAMPLE(9);  SAMPLE(10); SAMPLE(11);
+    SAMPLE(12); SAMPLE(13); SAMPLE(14); SAMPLE(15); SAMPLE(16); SAMPLE(17);
+    SAMPLE(18); SAMPLE(19); SAMPLE(20); SAMPLE(21); SAMPLE(22);
+#undef SAMPLE
+    observe(space, sizeof space);
+    v0 = ~v0;
+    observe(space, sizeof space);
+    return consume(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11,
+                   v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22);
+}
+EOF
+
+# Require the complement to use the register loaded from the far stack slot.
+# Merely checking for the absence of XC/XI would pass if the value never spilled.
+for mode in fullword halfword byte; do
+    case $mode in
+        fullword) load=L ;;
+        halfword) load=LH ;;
+        byte)     load=IC ;;
+    esac
+    if ! compile complement "$WORK/complement.c" "-std=gnu99 -O1 -DWORD=$mode"; then
+        echo "stack-complement $mode: FAIL ($(head -1 "$WORK/diag"))"; fail=1
+        continue
+    fi
+    if awk -v load="$load" '
+        $1 == "X" && indexed && $2 == value ",=F\047-1\047" { found = 1 }
+        { indexed = 0 }
+        $1 == load && $2 ~ /^[0-9]+,0\([0-9]+,13\)$/ {
+            split($2, addr, /[,()]/)
+            value = addr[1]
+            indexed = addr[3] == index_reg && offset >= 4096
+        }
+        {
+            index_reg = ""
+            if ($1 == "L" && $2 ~ /^[0-9]+,=F\047[0-9]+\047$/) {
+                split($2, imm, /[,\047]/)
+                index_reg = imm[1]
+                offset = imm[3] + 0
+            }
+        }
+        END { exit !found }
+    ' "$WORK/complement.s"; then
+        echo "stack-complement $mode: OK (indexed load and register XOR)"
+    else
+        echo "stack-complement $mode: FAIL (no indexed load from the far stack slot before XOR)"; fail=1
+    fi
+done
+
+# A base-only address still permits the memory forms.
+cat > "$WORK/complement-near.c" <<'EOF'
+void near(unsigned int *word, unsigned short *half, unsigned char *byte)
+{
+    *word = ~*word;
+    *half = ~*half;
+    *byte = ~*byte;
+}
+EOF
+if compile complement-near "$WORK/complement-near.c" "-O1" \
+   && grep -Eq "^ +XC +0\(4,[0-9]+\),=F'-1'" "$WORK/complement-near.s" \
+   && grep -Eq "^ +XC +0\(2,[0-9]+\),=XL2'FFFF'" "$WORK/complement-near.s" \
+   && grep -Eq '^ +XI +0\([0-9]+\),255$' "$WORK/complement-near.s"; then
+    echo "near-complement: OK (base-only XC and XI)"
+else
+    echo "near-complement: FAIL (missing a base-only memory complement)"; fail=1
+fi
+
 [ $fail = 0 ] && echo "ALL CC370 TESTS PASSED" || echo "FAILURES"
 exit $fail
